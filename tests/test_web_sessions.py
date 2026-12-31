@@ -61,11 +61,44 @@ def positional_open_session(source):
     return found
 
 
+def open_session_violations(root):
+    """Calls can also live in HTML handlers and JavaScript embedded in Python, including page.eval."""
+    found = []
+    for folder in (root / "src", root / "tests"):
+        for path in folder.rglob("*"):
+            if path.suffix not in {".js", ".html", ".py"} or not path.is_file():
+                continue
+            if path == Path(__file__):  # This file contains deliberately invalid calls.
+                continue
+            source = path.read_text(encoding="utf-8")
+            if "openSession" not in source:
+                continue
+            for line in positional_open_session(source):
+                found.append(f"{path.relative_to(root).as_posix()}: {line}")
+    return sorted(found)
+
+
 def test_open_session_callers_name_their_options():
     """A flag or callback after the id is not an error: the options ignore it, and a new session loses its draft."""
-    scripts = sorted((Path(server.__file__).parent / "web").glob("*.js"))
-    assert [f"{script.name}: {line}" for script in scripts
-            for line in positional_open_session(script.read_text(encoding="utf-8"))] == []
+    assert open_session_violations(Path(__file__).parents[1]) == []
+
+
+def test_open_session_check_finds_nested_and_embedded_calls(tmp_path):
+    bad = {
+        "src/freehand/web/actions/open.js": "openSession(id, true)",
+        "src/freehand/web/views/card.html": '<button onclick="guard(openSession)(id, null)">Open</button>',
+        "src/freehand/web/index.html": "<script>openSession(id, onOpen)</script>",
+        "src/freehand/preview.py": 'script = "openSession(id, false)"',
+        "tests/test_preview.py": 'page.eval("openSession(id, true)")',
+    }
+    for name, source in bad.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+    assert open_session_violations(tmp_path) == sorted(f"{name}: {line}" for name, line in bad.items())
+
+
+def test_open_session_check_rejects_positional_options_and_bare_callbacks():
     old = ["await openSession(id, true, onOpen);", "guard(openSession)(id, null)", "openSession(id, options)",
            "made.then(openSession)", "row.onclick = openSession"]
     assert positional_open_session("\n".join(old)) == old
