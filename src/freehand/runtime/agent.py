@@ -758,6 +758,7 @@ DEADLINE_EXPIRED = "The Persistent reasoning deadline expired."
 EMPTY_REPLIES = ("the model returned no assistant text or tool calls in 3 consecutive responses; "
                  "no final answer was received")
 EMPTY_TOKEN_LIMIT = "the model hit a token limit without answering"
+REASONING_TOKEN_LIMIT = "the model hit the output token limit while reasoning"
 
 
 class Agent:
@@ -1531,7 +1532,7 @@ class Agent:
         return pr["long"] if pr.get("long") and inp > int(pr.get("long_above") or LONG_CONTEXT_ABOVE) else pr
 
     def account(self, resp: dict[str, Any], *, keepalive: bool = False) -> int:
-        """Record usage and return the input tokens reported for this request (zero if unknown)."""
+        """Record usage and return the context this request was measured at (zero if unknown)."""
         u = resp.get("usage") or {}
         inp = int(u.get("input_tokens") or 0)
         cached = int(((u.get("input_tokens_details") or {}).get("cached_tokens")) or 0)
@@ -1583,7 +1584,7 @@ class Agent:
                      cache_write_tokens=written,
                      output_tokens=out, reasoning_tokens=reasoning, cost_usd=round(cost, 6) if has_cost else None,
                      latency_s=round(float(resp.get("_latency_s") or 0), 1), incomplete=resp.get("incomplete_details"))
-        return inp
+        return m["last_context_tokens"]     # set from this response alone, never carried over from an earlier one
 
     def _budget_stop(self) -> str | None:
         limit = self.cfg.get("max_cost_usd")
@@ -2090,7 +2091,7 @@ class Agent:
         deadline = latest_deadline(self.items) if persistent and not interactive else None
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
-        empty_replies, hit_token_limit = 0, False
+        empty_replies, window_stops, empty_error = 0, 0, EMPTY_REPLIES
         progress = _progress.Reminder() if self.cfg.get("progress_updates") is True else None
         rollback: tuple[list[dict[str, Any]], bool] | None = None
         while True:
@@ -2250,12 +2251,17 @@ class Agent:
                 deadline = latest_deadline(new_items) or deadline
                 if not deadline:
                     return "error", "No Persistent deadline returned. Check whether this connection supports it."
-            empty = not calls and not reply.strip()
             incomplete = resp.get("status") == "incomplete"
+            bare = not calls and not reply.strip()
+            # Reasoning the service takes back is something to continue from, like partial text, whatever stop
+            # reason came with it. That path is as it was: the same items and note, and the service rather than
+            # an estimate says when the longer request no longer fits.
+            resumable = bare and incomplete and _providers.replayable_reasoning(self, new_items)
             # Some gateways report only a length stop when the input leaves no room for an answer. Continuing
             # would just grow the same full prompt. Use measured input, not an estimate or a rounded percentage.
             window = self.cfg.get("context_window")
-            full_input = empty and incomplete and isinstance(window, int) and 0 < window <= input_tokens
+            remaining = window - input_tokens if isinstance(window, int) and window > 0 and input_tokens > 0 else None
+            full_input = bare and not resumable and incomplete and remaining is not None and remaining <= 0
             if _providers.context_exhausted(resp) or full_input:
                 # A paid, accepted input, but no usable assistant output. Never replay or run a partial call.
                 self.items.extend(item for item in new_items if item.get("role") == "user"
@@ -2272,14 +2278,38 @@ class Agent:
                         continue
                 return self._context_full()
             rollback = None
-            # Even an incomplete response has nothing to continue without text or a tool call. Retrying with
-            # cut-off notes would grow the prompt indefinitely, especially when a gateway omits the stop reason.
+            # A reply that ran into the end of the window has nowhere to continue to: the longer request cannot
+            # fit. A service that rejects it is handled above; one that keeps taking it is dropping input, so
+            # these are counted even when their reasoning goes back. With room left, that reasoning is progress.
+            at_window = bare and _providers.output_reached_window(resp, window, remaining)
+            empty = bare and (not resumable or at_window)
+            told = False
             if empty:
-                empty_replies += 1
+                # Counted apart from replies with nothing in them: however many of those came just before,
+                # reasoning that goes back is continued, and the service gets to say that it no longer fits.
+                if resumable:
+                    window_stops += 1
+                else:
+                    empty_replies += 1
+                repeats = window_stops if resumable else empty_replies
                 reason = (resp.get("incomplete_details") or {}).get("reason")
+                reasoned = resumable or _providers.has_reasoning_output(resp)
                 if incomplete and reason in ("length", "max_tokens", "max_output_tokens"):
-                    hit_token_limit = True
-                # Standalone reasoning isn't an answer. Only Persistent needs its reasoning and clock across retries.
+                    # What the person is told at the limit: shorten the input, or give reasoning less room.
+                    if at_window:
+                        empty_error = EMPTY_TOKEN_LIMIT
+                    elif reasoned:
+                        empty_error = REASONING_TOKEN_LIMIT
+                    elif empty_error == EMPTY_REPLIES:
+                        empty_error = EMPTY_TOKEN_LIMIT
+                # A model cut off while reasoning is told so below, exactly as it always was. The third such reply
+                # in a row ends the turn: the tries either start over or have no room left to go on.
+                told = incomplete and reasoned and repeats < 3
+            # Anything else without text or a call has nothing to continue from, even when incomplete. Retrying
+            # with cut-off notes would grow the prompt indefinitely, especially when a gateway omits the reason.
+            if empty and not told:
+                # Reasoning that cannot go back isn't an answer. Persistent keeps its clock, and the reasoning of a
+                # completed reply, across these retries.
                 kept_new = [item for item in new_items if item.get("role") == "user"
                             or (persistent and item.get("type") in ("reasoning", *_providers.Responses.TIMING))]
                 self.items.extend(kept_new)
@@ -2289,15 +2319,16 @@ class Agent:
                         if it.get("type") == "reasoning" and isinstance(it.get("id"), str)})
                 self.save_transcript()
                 self.save_meta()
-                if empty_replies >= 3:
-                    return "error", EMPTY_TOKEN_LIMIT if hit_token_limit else EMPTY_REPLIES
+                if repeats >= 3:
+                    return "error", empty_error
                 self.log(f"model returned no assistant text or tool calls; retrying in {RETRY_DELAY_S:g}s "
                          f"({empty_replies}/2)")
                 self.observe("retry", reason="the model sent an empty reply", status=None, wait_s=RETRY_DELAY_S,
                              attempt=empty_replies, max_retries=2, layer="empty")
                 self._sleep(RETRY_DELAY_S)
                 continue
-            empty_replies, hit_token_limit = 0, False
+            if not empty:
+                empty_replies, window_stops, empty_error = 0, 0, EMPTY_REPLIES
             if progress is not None:
                 progress.observe(reply)
             response_start = len(self.items)

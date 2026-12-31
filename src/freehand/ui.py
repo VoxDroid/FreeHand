@@ -47,8 +47,8 @@ from rich.text import Text
 from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, questions,
                       session, style, tui, updates, usercommands)
 from freehand.runtime import auth, compaction, osutil, providers
-from freehand.runtime.agent import (EMPTY_REPLIES, EMPTY_TOKEN_LIMIT, PRICING, Agent, Cancelled, SessionBusy,
-                                    base_model, catalog_pricing, image_part, plan_signs)
+from freehand.runtime.agent import (EMPTY_REPLIES, EMPTY_TOKEN_LIMIT, PRICING, REASONING_TOKEN_LIMIT, Agent,
+                                    Cancelled, SessionBusy, base_model, catalog_pricing, image_part, plan_signs)
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots, warm_async
 from freehand.terminal_theme import TerminalTheme
 
@@ -840,10 +840,17 @@ class Renderer:
         full = status == "context_full"
         label = "Context full" if full else status
         message = f"{label}: {summary}".rstrip(": ")
-        if full or (status == "error" and summary in (EMPTY_REPLIES, EMPTY_TOKEN_LIMIT)):
-            action = "Shorten" if full or summary == EMPTY_TOKEN_LIMIT else "Edit"
-            message += (". Use /rewind, select your message, then choose “Restore conversation” "
-                        f"to keep your files. {action} the message and retry.")
+        if full or (status == "error" and summary in (EMPTY_REPLIES, EMPTY_TOKEN_LIMIT, REASONING_TOKEN_LIMIT)):
+            if summary == REASONING_TOKEN_LIMIT:
+                message += (". Lower reasoning effort with /effort. For new sessions, you can also raise "
+                            "max_output_tokens in config.json if your provider supports it")
+            message += ". Use /rewind, select your message, then choose “Restore conversation” to keep your files."
+            if full or summary == EMPTY_TOKEN_LIMIT:
+                message += " Shorten the message and retry."
+            elif summary == EMPTY_REPLIES:
+                message += " Edit the message and retry."
+            else:
+                message += " Then send the message again."
         if full:
             message += " You can also edit the transcript with /context or use /model for a larger window."
         self.close_turn(Text(message, style="err"))
@@ -1735,9 +1742,16 @@ class Interactive:
         """What ↑ brings back of a sent message: pasted text whole, an image file by its path (it attaches again);
         a clipboard image, which nothing can bring back, is left out."""
         text = self.expand_pastes(text)
-        for n, path in self.image_paths.items():
-            text = text.replace(f"[Image #{n}]", shlex.quote(path))
-        return re.sub(r"\[Image #\d+\] ?", "", text)
+        def image_history(match: re.Match[str]) -> str:
+            n = int(match[1])
+            if n in self.image_paths:
+                return shlex.quote(self.image_paths[n]) + match[2]
+            if n in self.images:
+                return ""
+            # Literal labels are ordinary text, not unrecoverable clipboard attachments.
+            return match[0]
+
+        return re.sub(r"\[Image #(\d+)\]( ?)", image_history, text)
 
     def paste_image(self, pasted: bool = False) -> str | None:
         """Ctrl-V, or (*pasted*) a paste that brought no text. Every way out says something: a key that seems to do
