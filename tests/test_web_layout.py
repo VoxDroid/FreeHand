@@ -151,6 +151,36 @@ def test_activity_closes_when_it_covers_the_opened_conversation(client, chrome_p
     assert not page.exceptions
 
 
+def test_activity_does_not_keep_files_opened_while_a_conversation_loads(client, chrome_page):
+    page = chrome_page
+    open_review_queue(page, client, 1)
+    sid = page.eval("document.querySelector('.act-card').dataset.id")
+    page.eval("const readApi = api; api = async (path, ...args) => { const data = await readApi(path, ...args); "
+              "if (path.endsWith('?history=recent')) await new Promise(resolve => window.releaseRead = resolve); "
+              "return data; }")
+    click_control(page, ".act-card")
+    page.wait_for("typeof releaseRead === 'function'")
+    page.eval("freehandWorkbench.open('files')")
+    assert page.eval("document.querySelector('.workbench[data-section=files]').checkVisibility()")
+    page.eval("api = readApi; releaseRead()")
+    page.wait_for(f"view.session === {sid!r} && log.textContent.includes('Result for {sid}')")
+    assert page.eval("$('drawer').hidden && !view.drawer")
+    assert not page.exceptions
+
+
+@pytest.mark.parametrize("width", [1100, 390])
+def test_activity_cards_work_without_check_visibility(client, chrome_page, width):
+    page = chrome_page
+    open_review_queue(page, client, 1)
+    page.set_viewport(width, 844)
+    sid = page.eval("document.querySelector('.act-card').dataset.id")
+    assert page.eval("delete Element.prototype.checkVisibility")
+    click_control(page, ".act-card")
+    page.wait_for(f"view.session === {sid!r} && log.textContent.includes('Result for {sid}')")
+    assert page.eval("$('drawer').hidden") == (width == 390)
+    assert not page.exceptions
+
+
 def test_switching_conversations_closes_files_git_and_previews(client, chrome_page):
     page = chrome_page
     first, second = wb.create(client), wb.create(client)

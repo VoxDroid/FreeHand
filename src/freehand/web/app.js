@@ -4877,6 +4877,7 @@ function drawOpening(data, opened = false) {
 
 // carry: the session is being made for what is in the input (picking a model, sending): the text and the images
 // stay where they are, instead of the input showing the new session's empty draft
+// activityPanel: the Activity queue whose card asked for this; it stays open while it is beside the conversation
 async function openSession(id, { carry = false, onOpen, activityPanel } = {}) {
   window.freehandSuggestions?.leave();
   const focusStart = typeof document === "undefined" ? null : document.activeElement;
@@ -4909,8 +4910,9 @@ async function openSession(id, { carry = false, onOpen, activityPanel } = {}) {
   view.assetTicket = String(data.asset_ticket);
   scheduleAssetTicket(id, data.asset_ticket_expires_in);
   const switching = view.session !== id;
-  // The drawer may have changed while loading. Keep the original queue only when it's beside the conversation.
-  const reviewing = activityPanel?.checkVisibility();
+  // The drawer may have changed while loading: another panel replaces the queue's own node, closing hides it.
+  // Element.checkVisibility would say the same, but WebKit before Safari 17.4 does not have it.
+  const reviewing = view.drawer === "workbench" && activityPanel?.getClientRects().length;
   const keepActivity = reviewing && getComputedStyle($("drawer")).position !== "fixed";
   if ((switching || reviewing) && !keepActivity) closeDrawer();
   if (switching) {
@@ -6571,8 +6573,9 @@ function closeDrawer() {
   restoreReading(reading);
   drawSideButtons();
   if (returnFocus) {
-    const target = drawerFocusFrom?.isConnected && drawerFocusFrom.checkVisibility()
-      && drawerFocusFrom !== document.body ? drawerFocusFrom : document.querySelector(".panel-toggle");
+    // Not checkVisibility, which older WebKit lacks: a detached or hidden control has no client rects either.
+    const target = drawerFocusFrom?.getClientRects().length && drawerFocusFrom !== document.body
+      ? drawerFocusFrom : document.querySelector(".panel-toggle");
     target?.focus({ preventScroll: true });
   }
   drawerFocusFrom = null;
